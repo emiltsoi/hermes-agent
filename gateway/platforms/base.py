@@ -4592,13 +4592,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         scope_id: Optional[str] = None, guild_id: Optional[str] = None,
         parent_chat_id: Optional[str] = None, message_id: Optional[str] = None,
         role_authorized: bool = False, auto_thread_created: bool = False,
-        auto_thread_initial_name: Optional[str] = None) -> SessionSource:
+        auto_thread_initial_name: Optional[str] = None,
+        _platform: Optional["Platform"] = None,  # fleet C5: platform override for mesh routing
+    ) -> SessionSource:
         """Build a SessionSource (``gateway.profile_routes`` stamps the matching ``source.profile``)."""
         from gateway.bot_loop_guard import configured_bot_user
         def _opt(value) -> Optional[str]:
             return str(value) if value else None
         fields = dict(
-            platform=self.platform, chat_id=str(chat_id), chat_name=chat_name, chat_type=chat_type,
+            platform=_platform or self.platform, chat_id=str(chat_id), chat_name=chat_name, chat_type=chat_type,
             user_id=None if user_id is None or user_id == "" else str(user_id),
             user_name=user_name, thread_id=_opt(thread_id),
             chat_topic=(chat_topic or "").strip() or None, user_id_alt=user_id_alt,
