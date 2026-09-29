@@ -1,5 +1,6 @@
 """Tests for agent/checkpoints/manager.py — CheckpointManager (v2 single-store)."""
 
+import logging
 import argparse
 import json
 import os
