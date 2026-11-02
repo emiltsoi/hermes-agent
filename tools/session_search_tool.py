@@ -39,7 +39,8 @@ _DEMOTED_SESSION_SOURCES = ("cron",)
 # unbounded; the agent can scroll around a message for detail (#114344).
 _READ_MAX_CONTENT = 2000
 # FTS rows scanned before dedup-by-lineage — well above the distinct sessions a query
-# returns, so interactive matches buried under cron hits survive the demotion pass.
+# returns, so interactive matches buried under cron hits survive the demotion pass. This is
+# also the over-fetch that lets logical-message dedupe fill `limit` distinct sessions.
 _DISCOVER_SCAN_LIMIT = 300
 # exclude_session_ids: ids already inspected this task; capped so a runaway list can't fan out lineage walks.
 _EXCLUDE_SESSION_IDS_CAP = 20
@@ -47,7 +48,8 @@ _EXCLUDE_SESSION_IDS_CAP = 20
 _RELATIVE_BOUND_RE = re.compile(r"^(\d+)\s*(h|d|w)$", re.IGNORECASE)
 _RELATIVE_UNIT_SECONDS = {"h": 3600, "d": 86400, "w": 604800}
 # Raw FTS rows are only a plan input; the response hydrates its own window/bookends.
-_DISCOVER_SEARCH_FIELDS = ("id", "session_id", "role", "snippet", "source", "model", "session_started")
+_DISCOVER_SEARCH_FIELDS = ("id", "session_id", "role", "snippet", "source", "model", "session_started",
+                           "message_uid")
 # Compaction handoff summaries (agent/context_compressor.py); excluded from bookends.
 _COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")
 # /new, /reset, idle/daily expiry and CLI /new ("new_session") end the predecessor WITHOUT
@@ -372,6 +374,10 @@ def _discover(db, query: str, role_filter: Optional[list[str]], limit: int, sort
         fields=_DISCOVER_SEARCH_FIELDS, after_ts=after_ts, before_ts=before_ts), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
+    # Physical copies share a message_uid; collapse them before session-level dedupe so one
+    # message's copies cannot consume the scan window and starve the caller's other matches.
+    from hermes_state_search import _dedupe_search_rows
+    raw_results = _dedupe_search_rows(raw_results, limit=len(raw_results))
     # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
     # can't starve the user's own sessions out of the top `limit`; stable sort keeps BM25
     # order within each class.

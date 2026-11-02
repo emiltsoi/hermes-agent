@@ -281,6 +281,177 @@ class TestDiscoverySort:
 
 
 # =========================================================================
+# Logical-message dedupe (physical rows sharing a message_uid)
+# =========================================================================
+
+class TestSearchLogicalMessageDedupe:
+    """The shared FTS/LIKE read path must apply LIMIT to logical messages, not physical rows."""
+
+    @staticmethod
+    def _add(db, session_id, content, uid, timestamp, role="user"):
+        message_id = db.append_message(session_id, role=role, content=content)
+        db._conn.execute(
+            "UPDATE messages SET message_uid = ?, timestamp = ? WHERE id = ?",
+            (uid, timestamp, message_id),
+        )
+        return message_id
+
+    @staticmethod
+    def _uid(db, message_id):
+        return db._conn.execute(
+            "SELECT message_uid FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()[0]
+
+    def test_search_dedupes_duplicate_message_uids(self, db):
+        db.create_session("s_dupe", source="cli")
+        distinct = [
+            self._add(db, "s_dupe", f"needle distinct {label}", label * 32, 100 + i, role="assistant")
+            for i, label in enumerate(("b", "c"))
+        ]
+        copies = [
+            self._add(db, "s_dupe", f"needle duplicate copy {i}", "a" * 32, 200 + i)
+            for i in range(5)
+        ]
+        db._conn.commit()
+
+        rows = db.search_messages(
+            "needle", limit=3, sort="newest", fields=("id", "session_id", "snippet")
+        )
+
+        uids = [self._uid(db, row["id"]) for row in rows]
+        assert len(rows) == 3
+        assert len(set(uids)) == 3
+        assert set(uids) == {"a" * 32, "b" * 32, "c" * 32}
+        assert set(row["id"] for row in rows) == {max(copies), *distinct}
+
+    def test_search_dedupe_keeps_newest_copy(self, db):
+        db.create_session("s_dupe", source="cli")
+        copies = [
+            self._add(db, "s_dupe", f"needle copy {label}", "a" * 32, 300 + i)
+            for i, label in enumerate(("old", "middle", "newest"))
+        ]
+        db._conn.commit()
+
+        # Oldest order puts the lowest rowid first; dedupe must still keep the newest copy.
+        rows = db.search_messages(
+            "needle", limit=1, sort="oldest", fields=("id", "session_id", "snippet")
+        )
+
+        assert len(rows) == 1
+        assert rows[0]["id"] == max(copies)
+        assert "newest" in rows[0]["snippet"]
+
+    def test_search_dedupe_does_not_collapse_null_uids(self, db):
+        db.create_session("s_dupe", source="cli")
+        first = self._add(db, "s_dupe", "needle null uid one", None, 400)
+        second = self._add(db, "s_dupe", "needle null uid two", None, 401)
+        db._conn.commit()
+
+        rows = db.search_messages(
+            "needle", limit=2, sort="newest", fields=("id", "session_id")
+        )
+
+        assert {row["id"] for row in rows} == {first, second}
+
+    def test_search_dedupe_preserves_limit_after_collapse(self, db):
+        db.create_session("s_dupe", source="cli")
+        distinct = [
+            self._add(db, "s_dupe", f"needle distinct {i}", f"{i}" * 32, 500 + i, role="assistant")
+            for i in range(3)
+        ]
+        copies = [
+            self._add(db, "s_dupe", f"needle duplicate copy {i}", "a" * 32, 600 + i)
+            for i in range(10)
+        ]
+        db._conn.commit()
+
+        rows = db.search_messages(
+            "needle", limit=5, sort="newest", fields=("id", "session_id", "snippet")
+        )
+
+        uids = [self._uid(db, row["id"]) for row in rows]
+        assert len(rows) == 4
+        assert len(set(uids)) == 4
+        assert max(copies) in {row["id"] for row in rows}
+        assert set(distinct) <= {row["id"] for row in rows}
+
+    def test_search_like_fallback_also_dedupes(self, db, monkeypatch):
+        db.create_session("s_dupe", source="cli")
+        distinct = [
+            self._add(db, "s_dupe", f"猫 distinct {label}", label * 32, 700 + i, role="assistant")
+            for i, label in enumerate(("b", "c"))
+        ]
+        copies = [
+            self._add(db, "s_dupe", f"猫 duplicate copy {i}", "a" * 32, 800 + i)
+            for i in range(5)
+        ]
+        db._conn.commit()
+
+        like_calls = []
+        original = db._like_rows
+
+        def _track_like(*args, **kwargs):
+            like_calls.append(1)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(db, "_like_rows", _track_like)
+        # A lone CJK character skips the bigram/trigram indexes and routes through LIKE.
+        rows = db.search_messages(
+            "猫", limit=3, fields=("id", "session_id", "snippet")
+        )
+
+        uids = [self._uid(db, row["id"]) for row in rows]
+        assert like_calls, "test must exercise the LIKE fallback, not the FTS route"
+        assert len(rows) == 3
+        assert len(set(uids)) == 3
+        assert set(uids) == {"a" * 32, "b" * 32, "c" * 32}
+        assert set(row["id"] for row in rows) == {max(copies), *distinct}
+
+    def test_search_dedupe_is_scoped_per_session(self, db):
+        db.create_session("s_a", source="cli")
+        db.create_session("s_b", source="cli")
+        first = self._add(db, "s_a", "needle same uid", "a" * 32, 900)
+        second = self._add(db, "s_b", "needle same uid", "a" * 32, 901)
+        db._conn.commit()
+
+        rows = db.search_messages(
+            "needle", limit=2, sort="newest", fields=("id", "session_id")
+        )
+
+        assert {row["id"] for row in rows} == {first, second}
+
+    def test_search_dedupe_passes_rows_without_uid_column(self):
+        from hermes_state_search import _dedupe_search_rows
+
+        rows = [
+            {"id": 1, "session_id": "s_a"},
+            {"id": 2, "session_id": "s_a"},
+        ]
+
+        assert _dedupe_search_rows(rows, limit=10) == rows
+
+    def test_session_search_scan_is_not_starved_by_duplicate_copies(self, db):
+        db.create_session("s_many", source="cli")
+        db.append_messages_batch("s_many", [
+            {"role": "assistant", "content": f"needle duplicate {i}", "timestamp": 100 + i}
+            for i in range(320)
+        ])
+        db._conn.execute(
+            "UPDATE messages SET message_uid = ? WHERE session_id = ?", ("a" * 32, "s_many")
+        )
+        db.create_session("s_other", source="cli")
+        self._add(db, "s_other", "needle other", "b" * 32, 1000, role="assistant")
+        db._conn.commit()
+
+        # 320 physical copies exceed the 300-row discovery scan. With LIMIT applied to
+        # physical rows, the other session never reaches discovery at all.
+        result = json.loads(session_search(query="needle", limit=2, sort="oldest", db=db))
+
+        assert result["success"] is True
+        assert {hit["session_id"] for hit in result["results"]} == {"s_many", "s_other"}
+
+
+# =========================================================================
 # Scroll shape (session_id + around_message_id)
 # =========================================================================
 

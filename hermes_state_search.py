@@ -139,7 +139,11 @@ _LIKE_TOKEN_RE = re.compile(r'"[^"]+"|\S+')
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
 
 # Column list shared by every search route (snippet + metadata, never content).
-_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at AS session_started"
+_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at AS session_started, m.message_uid"
+# A logical message can have many physical rows after compaction/copy paths re-issue ids. Fetch
+# extra rows so dedupe cannot let one message's copies consume the caller's whole LIMIT window.
+_SEARCH_DEDUPE_OVERFETCH = 4
+_SEARCH_DEDUPE_FETCH_CAP = 2000
 _LIKE_SNIPPET_SQL = "substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet"
 _LIKE_ANY_COLUMN_SQL = (
     "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' OR m.tool_calls LIKE ? ESCAPE '\\')"
@@ -255,6 +259,54 @@ def _search_select_sql(snippet_sql: str, from_sql: str, where: list[str], order_
         """
 
 
+def _search_fetch_limit(limit: int, offset: int) -> int:
+    """Physical rows to fetch so logical-message dedupe can still fill ``limit`` from ``offset``."""
+    wanted = max(1, limit) + max(0, offset)
+    return max(wanted, min(wanted * _SEARCH_DEDUPE_OVERFETCH, _SEARCH_DEDUPE_FETCH_CAP))
+
+
+def _search_row_rank(row: dict[str, Any]) -> tuple[int, Any]:
+    """Comparable physical-row age: newer rows sort higher (``rowid``, else the id alias)."""
+    rowid = row.get("rowid")
+    if rowid is None:
+        rowid = row.get("id")
+    if rowid is None:
+        return (-1, 0)
+    try:
+        return (1, int(rowid))
+    except (TypeError, ValueError):
+        return (0, str(rowid))
+
+
+def _dedupe_search_rows(rows: list[dict[str, Any]], limit: int, offset: int = 0) -> list[dict[str, Any]]:
+    """Collapse physical copies of one logical message, then apply the caller's window.
+
+    ``message_uid`` is scoped by ``session_id`` and the newest physical copy (highest rowid) wins;
+    surviving rows keep their original order. NULL/empty uids are each unique (no identity was
+    recorded), and rows whose shape has no ``message_uid`` key pass through untouched.
+    """
+    if not rows or limit <= 0:
+        return []
+    winners: dict[tuple[Any, str], int] = {}
+    for index, row in enumerate(rows):
+        uid = row.get("message_uid") if "message_uid" in row else None
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        key = (row.get("session_id"), uid)
+        current = winners.get(key)
+        if current is None or _search_row_rank(row) > _search_row_rank(rows[current]):
+            winners[key] = index
+    deduped: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        uid = row.get("message_uid") if "message_uid" in row else None
+        if not isinstance(uid, str) or not uid.strip():
+            deduped.append(row)  # no recorded identity: never collapse two of these
+        elif winners.get((row.get("session_id"), uid)) == index:
+            deduped.append(row)
+    start = max(0, offset)
+    return deduped[start:start + limit]
+
+
 def _search_filter_clauses(
     where: list[str], params: list, *, include_inactive: bool, source_filter: Optional[list[str]],
     exclude_sources: Optional[list[str]], role_filter: Optional[list[str]],
@@ -289,7 +341,8 @@ class SessionSearchMixin:
     """See module docstring — mixin for SessionDB (Search cluster)."""
 
     _SEARCH_MESSAGE_RESULT_FIELDS = (
-        "id", "session_id", "role", "snippet", "timestamp", "tool_name", "source", "model", "session_started", "context"
+        "id", "session_id", "role", "snippet", "timestamp", "tool_name", "source", "model", "session_started",
+        "message_uid", "context"
     )
 
     @classmethod
@@ -1250,6 +1303,10 @@ class SessionSearchMixin:
             match.pop("content", None)
         if result_fields is not None:
             matches = [{field: match[field] for field in result_fields if field in match} for match in matches]
+        else:
+            # message_uid is an internal dedupe key; default result shape stays unchanged.
+            for match in matches:
+                match.pop("message_uid", None)
         return matches
 
     # ── search_messages ────────────────────────────────────────────────────
@@ -1288,31 +1345,37 @@ class SessionSearchMixin:
         projection. ``sort``: None = BM25 rank; "newest"/"oldest" = timestamp then rank (the
         CJK LIKE fallback ignores it). Rewound rows (``active=0, compacted=0``) are excluded
         by default; compaction-archived rows ARE included; ``include_inactive`` = every row.
+        ``limit``/``offset`` count LOGICAL messages: physical copies sharing a ``message_uid``
+        are collapsed (newest row wins) after an over-fetch, before the window is applied.
         ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,
         trigram, LIKE fallback, unindexed-gap supplement)."""
         result_fields = self._search_message_fields(fields)
         if not query or not query.strip():
             return []
         query = self._sanitize_fts5_query(query)
-        if not query:
+        if not query or limit <= 0:
             return []
+        offset = max(0, offset)
+        fetch_limit = _search_fetch_limit(limit, offset)
         filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                        exclude_sources=exclude_sources, role_filter=role_filter,
                        after_ts=after_ts, before_ts=before_ts)
         # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
         # opt-in full-body path and scans canonical rows via LIKE.
         if role_filter and "tool" in role_filter:
-            matches = self._search_messages_like_fallback(query, limit=limit, offset=offset, sort=sort, **filters)
-            return self._finalize_search_matches(matches, result_fields=result_fields)
+            matches = self._search_messages_like_fallback(query, limit=fetch_limit, offset=0, sort=sort, **filters)
+            return self._finalize_search_matches(
+                _dedupe_search_rows(matches, limit, offset), result_fields=result_fields)
         self._refresh_fts_stale_state()
         if self._fts_stale:
-            matches = self._search_messages_like_fallback(query, limit=limit, offset=offset, sort=sort, **filters)
-            return self._finalize_search_matches(matches, result_fields=result_fields)
+            matches = self._search_messages_like_fallback(query, limit=fetch_limit, offset=0, sort=sort, **filters)
+            return self._finalize_search_matches(
+                _dedupe_search_rows(matches, limit, offset), result_fields=result_fields)
         if not self._fts_enabled:
             return []
 
         order_by_sql = _FTS_ORDER_BY.get(sort.strip().lower() if isinstance(sort, str) else None, "ORDER BY rank")
-        route = dict(order_by_sql=order_by_sql, limit=limit, offset=offset, **filters)
+        route = dict(order_by_sql=order_by_sql, limit=fetch_limit, offset=0, **filters)
         # Tool rows and FTS_TRIGRAM_EXCLUDED_SOURCES sessions are excluded from the trigram/cjk
         # indexes (see FTS_TRIGRAM_SQL); an explicit filter for them must scan the base table.
         wants_unindexed_rows = (bool(role_filter) and "tool" in role_filter) or (
@@ -1335,14 +1398,15 @@ class SessionSearchMixin:
                 # stale-open/repair paths retain rebuild ownership.
                 if not self._enter_fts_fail_open(exc):
                     raise
-                matches = self._search_messages_like_fallback(query, limit=limit, offset=offset, sort=sort, **filters)
+                matches = self._search_messages_like_fallback(
+                    query, limit=fetch_limit, offset=0, sort=sort, **filters)
 
         # Deferred-rebuild supplement: while the backfill is pending the FTS indexes miss
         # the (progress, high_water] gap; top up with a bounded LIKE scan so old messages
         # never vanish mid-rebuild. Cost decays to zero as the backfill advances.
-        if self.fts_rebuild_status() is not None and len(matches) < limit:
+        if self.fts_rebuild_status() is not None and len(matches) < fetch_limit:
             try:
-                gap_matches = self._search_unindexed_gap(query, limit - len(matches), **filters)
+                gap_matches = self._search_unindexed_gap(query, fetch_limit - len(matches), **filters)
                 seen_ids = {m["id"] for m in matches}
                 matches.extend(m for m in gap_matches if m["id"] not in seen_ids)
             except sqlite3.OperationalError as exc:
@@ -1381,7 +1445,8 @@ class SessionSearchMixin:
                 matches = self._match_rows("messages_fts", relaxed, fail_open="OR-relaxed",
                                            operational_debug="OR-relaxed FTS retry failed; keeping empty result",
                                            **route) or matches
-        return self._finalize_search_matches(matches, result_fields=result_fields)
+        return self._finalize_search_matches(
+            _dedupe_search_rows(matches, limit, offset), result_fields=result_fields)
 
     def _search_cjk(self, query: str, wants_unindexed_rows: bool, route: dict[str, Any]) -> list[dict[str, Any]]:
         """CJK routing: the unicode61 table splits CJK into single characters (false positives,
