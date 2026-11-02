@@ -46,7 +46,8 @@ _DEMOTED_SESSION_SOURCES = ("cron",)
 # unbounded; the agent can scroll around a message for detail (#114344).
 _READ_MAX_CONTENT = 2000
 # FTS rows scanned before dedup-by-lineage — well above the distinct sessions a query
-# returns, so interactive matches buried under cron hits survive the demotion pass.
+# returns, so interactive matches buried under cron hits survive the demotion pass. This is
+# also the over-fetch that lets logical-message dedupe fill `limit` distinct sessions.
 _DISCOVER_SCAN_LIMIT = 300
 # exclude_session_ids: ids already inspected this task; capped so a runaway list can't fan out lineage walks.
 _EXCLUDE_SESSION_IDS_CAP = 20
