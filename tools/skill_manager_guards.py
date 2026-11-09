@@ -4,6 +4,7 @@ operation may proceed, else a refusal (error dict or message). Origin-owned stat
 so test patches keep working."""
 
 import contextvars as _ctxvars
+import hashlib as _hashlib
 import logging
 import threading
 from contextlib import suppress
@@ -276,14 +277,134 @@ def _background_review_external_write_guard(name: str, action: str) -> Optional[
         f"instead.{draft_hint}")
 
 
-def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
+_PROSE_WRITE_ACTIONS = frozenset({"patch", "edit", "write_file", "remove_file"})
+
+
+def _quarantine_dir(skill_dir: Path) -> Path:
+    """Drafts live beside the skills root that owns the skill, so the promoting wife finds them there."""
+    return _containing_skills_root(skill_dir) / ".curator_drafts"
+
+
+def _proposed_text(action: str, target: Path, payload: dict[str, Any]) -> tuple[Optional[str], str]:
+    """The text the fork wanted to write. Returns (text, note); text None means we cannot know it."""
+    if action == "write_file":
+        body = payload.get("file_content") if payload.get("file_path") else payload.get("content")
+        if body is None:
+            body = payload.get("file_content") if payload.get("file_content") is not None else payload.get("content")
+        return (body, "") if isinstance(body, str) else (None, "no content supplied")
+    if action in {"patch", "edit"}:
+        old, new = payload.get("old_string"), payload.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str):
+            return None, "patch without old_string/new_string"
+        try:
+            current = target.read_text(encoding="utf-8")
+        except OSError as e:
+            return None, f"cannot read target: {e}"
+        if old not in current:
+            return None, "old_string not found in the current file (the fork patched a stale copy)"
+        out = current.replace(old, new) if payload.get("replace_all") else current.replace(old, new, 1)
+        return out, ""
+    if action == "remove_file":
+        return "", "remove_file: the proposal is a deletion (empty draft)"
+    return None, f"unsupported action {action}"
+
+
+def _background_review_profile_prose_guard(
+    name: str, action: str, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """A background review may reorganise the shelf; it may not write on the pages.
+
+    Why this exists (2026-11-09, Emil-directed): the external-root fence refused 216 of 216 curator
+    writes into fleet/shared, which read as "the curator does nothing" — while it wrote 562 lines
+    into Zero's own profile skills in three minutes, live in the reasoning path, uncommitted and
+    indistinguishable from her prose. The fence covered the shared tree; the tree a wife reasons
+    with was wide open. Refusing alone also LOST the proposals (216 of them), which is the other half
+    of the bug: the good ones were as invisible as the bad ones.
+
+    So: content writes are QUARANTINED, not refused, and not applied. Structural work (create,
+    delete-with-absorbed_into, consolidation) is untouched — archiving a duplicate is housekeeping,
+    rewriting a SKILL.md body is authorship.
+
+    A wife's pen promotes. Exit: the tool call reports the draft path, and the file is unchanged.
+    """
+    if action not in _PROSE_WRITE_ACTIONS or not _is_background_review():
+        return None
+    try:
+        from tools import skill_manager_tool as _smt
+
+        existing = _smt._find_skill(name)
+        if not existing:
+            return None
+        skill_dir = Path(existing["path"])
+        from agent.skill_utils import is_external_skill_path
+
+        if is_external_skill_path(skill_dir):
+            return None            # the external guard already refused this one, with its own wording
+    except Exception:
+        logger.debug("profile prose guard lookup failed for %s", name, exc_info=True)
+        return None
+
+    rel = payload.get("file_path") or "SKILL.md"
+    target = skill_dir / rel
+
+    # Precedence matters: read-before-write is the senior rule. If the fork has not loaded this exact
+    # target in this review turn, stay out of the way and let that guard refuse with its own message —
+    # otherwise a quarantine reply teaches the fork "drafted" while it never read the file it edited.
+    if not _background_review_has_read(target):
+        return None
+
+    text, note = _proposed_text(action, target, payload)
+
+    drafts = _quarantine_dir(skill_dir)
+    log = drafts / "PROPOSALS.log"
+    try:
+        drafts.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now().isoformat(timespec='seconds')}\t{action}\t{name}\t"
+                         f"quarantine-failed\t{note}\n")
+            return _refusal(
+                f"Refusing background curator {action} for skill '{name}': the proposal could not be "
+                f"quarantined ({note}), so applying it would be an unreviewed change with no artefact. "
+                f"Re-issue the write with full content, or state the change in the review reply.",
+                _quarantined=None)
+        dest = drafts / name.replace("/", "__") / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        digest = _hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().isoformat(timespec='seconds')}\t{action}\t{name}\t"
+                     f"quarantined\t{dest}\t{digest}\n")
+    except Exception as e:
+        logger.debug("could not quarantine curator proposal for %s", name, exc_info=True)
+        return _refusal(
+            f"Refusing background curator {action} for skill '{name}': quarantine failed "
+            f"({type(e).__name__}), and an unreviewed write is not applied without one.",
+            _quarantined=None)
+
+    return _refusal(
+        f"Background curator {action} for skill '{name}' was NOT applied: '{rel}' in a wife's own "
+        f"skill tree is prose she reasons with, so the change is quarantined for her pen. The proposed "
+        f"file is at {dest} (sha256 {digest}, {len(text)} chars){(' — ' + note) if note else ''}. "
+        f"Drafting is the deliverable here; do not retry the same write in a loop.",
+        _quarantined=str(dest))
+
+
+def _background_review_preflight(
+    action: str, name: str, payload: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    """Every unattended-write gate, in precedence order.
+
+    delete -> consolidation guard; external root -> refuse (live for every seat at write time);
+    own profile -> quarantine the prose into .curator_drafts for the owner's pen.
+    """
     from tools import skill_manager_tool as _smt
     existing = _smt._find_skill(name)
     if not existing:
         return None
     if action == "delete":
         return _background_review_delete_guard(name, existing["path"])
-    return _background_review_external_write_guard(name, action)
+    if external := _background_review_external_write_guard(name, action):
+        return external
+    return _background_review_profile_prose_guard(name, action, payload or {})
 
 
 def _curator_consolidation_delete_guard(
