@@ -16,6 +16,11 @@ from typing import BinaryIO, Sequence, TextIO
 
 EXTERNAL_SUPERVISOR_FLAG = "--external-supervisor"
 _LAUNCHD_LABEL_ENV = "HERMES_LAUNCHD_LABEL"
+
+# Same tuple, same reason: see gateway/restart.py FLEET_LAUNCHD_NAMESPACES. This module re-exports the
+# label into the wrapper's child, so if the predicate here rejects the namespace the label never
+# reaches the gateway and the drain cap silently disengages. Both readers must agree or neither works.
+FLEET_LAUNCHD_NAMESPACES = ("ai.hermes", "local.hermes")
 # gateway.restart.GATEWAY_FATAL_CONFIG_EXIT_CODE. This wrapper is a launcher boot
 # file: it runs from a source slice and stays stdlib-only.
 _GATEWAY_FATAL_CONFIG_EXIT_CODE = 78
@@ -119,7 +124,7 @@ def _child_launchd_label_env(environ: Mapping[str, str] | None = None) -> dict[s
     env = os.environ if environ is None else environ
     for variable in ("XPC_SERVICE_NAME", _LAUNCHD_LABEL_ENV):
         label = str(env.get(variable, "") or "").strip()
-        if label.startswith("ai.hermes"):
+        if label.startswith(FLEET_LAUNCHD_NAMESPACES):
             return {_LAUNCHD_LABEL_ENV: label}
     return {}
 

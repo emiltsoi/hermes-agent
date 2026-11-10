@@ -73,6 +73,16 @@ SYSTEMD_TIMEOUT_STOP_SEC_FLOOR = 60.0
 # unclean-exit half of the state.db corruption class.
 LAUNCHD_GUI_EXIT_TIMEOUT_CLAMP_S = 60
 LAUNCHD_STOP_CLEANUP_RESERVE_S = 10.0
+
+# launchd job labels this fleet answers to. `ai.hermes` is upstream's namespace and stays accepted;
+# `local.hermes` is what every job in THIS fleet is actually called (36 plists, 0 ai.hermes, measured
+# 2026-11-10). The predicate used to test only `ai.hermes`, so launchd_job_label() returned None for
+# every seat here, no label meant no `launchctl print`, no ExitTimeOut read, and the drain fell back
+# to the configured 330 s while launchd SIGKILLs at 5 s (ExitTimeOut absent => launchd default 5).
+# Silent, total, and invisible from outside because a killed restart still comes back up.
+# A namespace literal is an inference exactly like an environment variable: when the fleet renamed
+# its jobs, this stopped answering and nothing raised. Any new namespace belongs in this tuple.
+FLEET_LAUNCHD_NAMESPACES = ("ai.hermes", "local.hermes")
 # How far before launchd's SIGKILL the thread watchdog must fire so its
 # faulthandler dump + os._exit actually land (the dump is sub-second; the
 # margin covers a slow disk).
@@ -102,7 +112,7 @@ def launchd_job_label(environ: Mapping[str, str] | None = None) -> str | None:
     env = os.environ if environ is None else environ
     for var in ("XPC_SERVICE_NAME", LAUNCHD_LABEL_ENV):
         label = str(env.get(var, "") or "").strip()
-        if label.startswith("ai.hermes"):
+        if label.startswith(FLEET_LAUNCHD_NAMESPACES):
             return label
     return None
 
