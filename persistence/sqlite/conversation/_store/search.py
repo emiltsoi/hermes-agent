@@ -69,7 +69,12 @@ _LIKE_TOKEN_RE = re.compile(r'"[^"]+"|\S+')
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
 
 
-_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at AS session_started"
+_SEARCH_SELECT_TAIL = "m.timestamp, m.tool_name, s.source, s.model, s.started_at AS session_started, m.message_uid"
+
+# A logical message can have many physical rows after compaction/copy paths re-insert it; the
+# read path reads extra rows so collapsing those copies cannot empty the caller's limit window.
+_SEARCH_DEDUPE_OVERFETCH = 4
+_SEARCH_DEDUPE_FETCH_CAP = 2000
 
 
 _LIKE_SNIPPET_SQL = "substr(m.content, max(1, instr(m.content, ?) - 40), 120) AS snippet"
@@ -212,6 +217,58 @@ def _search_filter_clauses(
 _SEARCH_MESSAGE_RESULT_FIELDS = (
     "id", "session_id", "role", "snippet", "timestamp", "tool_name", "source", "model", "session_started", "context"
 )
+
+
+def _search_fetch_limit(limit: int) -> int:
+    """Physical rows to read so collapsing copies can still fill ``limit`` logical messages.
+
+    ``0`` stays empty and a negative limit stays unbounded, as SQL's ``LIMIT 0`` / ``LIMIT -1``."""
+    if limit <= 0:
+        return limit
+    return max(limit, min(limit * _SEARCH_DEDUPE_OVERFETCH, _SEARCH_DEDUPE_FETCH_CAP))
+
+
+def _search_row_rank(row: dict[str, Any]) -> tuple[int, Any]:
+    """Comparable physical-row age: newer rows sort higher (``rowid``, else the id column)."""
+    rowid = row.get("rowid")
+    if rowid is None:
+        rowid = row.get("id")
+    if rowid is None:
+        return (-1, 0)
+    try:
+        return (1, int(rowid))
+    except (TypeError, ValueError):
+        return (0, str(rowid))
+
+
+def _dedupe_search_rows(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Collapse physical copies of one logical message, then apply the caller's window.
+
+    ``message_uid`` names a logical message and is scoped by ``session_id``: compaction archives a
+    row (``active = 0``) and a re-flush writes the same message again, and search reads both, so one
+    message could occupy several result rows and several slots of ``limit``. The newest physical copy
+    (highest rowid/id) survives, in its original position. Rows with no recorded identity (NULL or
+    blank uid, or a row shape without the key) are each unique and never collapse.
+    """
+    if not rows or limit == 0:
+        return []
+    winners: dict[tuple[Any, str], int] = {}
+    for index, row in enumerate(rows):
+        uid = row.get("message_uid")
+        if not isinstance(uid, str) or not uid.strip():
+            continue
+        key = (row.get("session_id"), uid)
+        current = winners.get(key)
+        if current is None or _search_row_rank(row) > _search_row_rank(rows[current]):
+            winners[key] = index
+    deduped: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        uid = row.get("message_uid")
+        if not isinstance(uid, str) or not uid.strip():
+            deduped.append(row)  # no recorded identity: never collapse two of these
+        elif winners.get((row.get("session_id"), uid)) == index:
+            deduped.append(row)
+    return deduped if limit < 0 else deduped[:limit]
 
 
 def _search_message_fields(fields: Optional[Collection[str]]) -> Optional[tuple[str, ...]]:
@@ -625,8 +682,12 @@ def _refresh_fts_stale_state(holder: StoreHolder) -> None:
 
 
 def _finalize_search_matches(
-    holder: StoreHolder, matches: list[dict[str, Any]], result_fields: Optional[Collection[str]] = None) -> list[dict[str, Any]]:
-    """Attach neighboring messages in bounded batches, only when context is requested."""
+    holder: StoreHolder, matches: list[dict[str, Any]], result_fields: Optional[Collection[str]] = None,
+    limit: Optional[int] = None) -> list[dict[str, Any]]:
+    """Collapse physical copies of one logical message (when ``limit`` is given, so ``limit`` counts
+    logical messages), attach neighboring messages in bounded batches, then apply the projection."""
+    if limit is not None:
+        matches = _dedupe_search_rows(matches, limit)
     if result_fields is None or "context" in result_fields:
         for start in range(0, len(matches), 500):
             batch = matches[start:start + 500]
@@ -651,6 +712,10 @@ def _finalize_search_matches(
         match.pop("content", None)
     if result_fields is not None:
         matches = [{field: match[field] for field in result_fields if field in match} for match in matches]
+    else:
+        # message_uid is an internal dedupe key; a caller's default result shape never carried it.
+        for match in matches:
+            match.pop("message_uid", None)
     return matches
 
 
@@ -682,12 +747,14 @@ def _search_messages_stale(holder: StoreHolder, query: str, limit: int, offset: 
                            filters: dict[str, Any], result_fields) -> list[dict[str, Any]]:
     """Search canonical rows while FTS is detached. Latin retries use this path on the
     triggering and later requests: exact terms, then any term on a miss. A triggering
-    CJK trigram failure uses the separate any-term fallback in _search_cjk."""
-    matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
+    CJK trigram failure uses the separate any-term fallback in _search_cjk.
+    ``limit`` counts LOGICAL messages, so the read over-fetches before the copies collapse."""
+    fetch_limit = _search_fetch_limit(limit)
+    matches = _search_messages_like_fallback(holder, query, limit=fetch_limit, offset=offset, sort=sort, **filters)
     relaxed = None if matches or _contains_cjk(query) else _or_relaxed_query(query)
     if relaxed is not None:
-        matches = _search_messages_like_fallback(holder, relaxed, limit=limit, offset=offset, sort=sort, **filters)
-    return _finalize_search_matches(holder, matches, result_fields=result_fields)
+        matches = _search_messages_like_fallback(holder, relaxed, limit=fetch_limit, offset=offset, sort=sort, **filters)
+    return _finalize_search_matches(holder, matches, result_fields=result_fields, limit=limit)
 
 
 def _search_messages_impl(
@@ -702,21 +769,24 @@ def _search_messages_impl(
     CJK LIKE fallback ignores it). Rewound rows (``active=0, compacted=0``) are excluded
     by default; compaction-archived rows ARE included; ``include_inactive`` = every row.
     ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,
-    trigram, LIKE fallback, unindexed-gap supplement)."""
+    trigram, LIKE fallback, unindexed-gap supplement). ``limit`` counts LOGICAL messages: physical
+    copies sharing a ``message_uid`` in one session collapse to the newest row before the window
+    fills, so the routes over-read (``_search_fetch_limit``) to keep ``limit`` reachable."""
     result_fields = _search_message_fields(fields)
     if not query or not query.strip():
         return []
     query = _sanitize_fts5_query(query)
     if not query:
         return []
+    fetch_limit = _search_fetch_limit(limit)
     filters = dict(include_inactive=include_inactive, source_filter=source_filter,
                    exclude_sources=exclude_sources, role_filter=role_filter,
                    after_ts=after_ts, before_ts=before_ts)
     # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
     # opt-in full-body path and scans canonical rows via LIKE.
     if role_filter and "tool" in role_filter:
-        matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
-        return _finalize_search_matches(holder, matches, result_fields=result_fields)
+        matches = _search_messages_like_fallback(holder, query, limit=fetch_limit, offset=offset, sort=sort, **filters)
+        return _finalize_search_matches(holder, matches, result_fields=result_fields, limit=limit)
     _refresh_fts_stale_state(holder)
     if holder._fts_stale:
         return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
@@ -724,7 +794,7 @@ def _search_messages_impl(
         return []
 
     order_by_sql = _FTS_ORDER_BY.get(sort.strip().lower() if isinstance(sort, str) else None, _FTS_RANK_ORDER_BY)
-    route = dict(order_by_sql=order_by_sql, limit=limit, offset=offset, **filters)
+    route = dict(order_by_sql=order_by_sql, limit=fetch_limit, offset=offset, **filters)
     # Tool rows and FTS_TRIGRAM_EXCLUDED_SOURCES sessions are excluded from the trigram
     # index (see FTS_TRIGRAM_SQL); an explicit filter for them must scan the base table.
     wants_unindexed_rows = (bool(role_filter) and "tool" in role_filter) or (
@@ -751,9 +821,9 @@ def _search_messages_impl(
     # Deferred-rebuild supplement: while the backfill is pending the FTS indexes miss
     # the (progress, high_water] gap; top up with a bounded LIKE scan so old messages
     # never vanish mid-rebuild. Cost decays to zero as the backfill advances.
-    if fts_rebuild_status(holder) is not None and len(matches) < limit:
+    if fts_rebuild_status(holder) is not None and len(matches) < fetch_limit:
         try:
-            gap_matches = _search_unindexed_gap(holder, query, limit - len(matches), **filters)
+            gap_matches = _search_unindexed_gap(holder, query, fetch_limit - len(matches), **filters)
             seen_ids = {m["id"] for m in matches}
             matches.extend(m for m in gap_matches if m["id"] not in seen_ids)
         except sqlite3.OperationalError as exc:
@@ -785,7 +855,7 @@ def _search_messages_impl(
     if not matches and holder._fts_stale:
         # A retry detached the indexes: answer as every later request on this store will.
         return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
-    return _finalize_search_matches(holder, matches, result_fields=result_fields)
+    return _finalize_search_matches(holder, matches, result_fields=result_fields, limit=limit)
 
 
 def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, route: dict[str, Any]) -> list[dict[str, Any]]:
