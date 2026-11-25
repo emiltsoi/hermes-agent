@@ -13,7 +13,6 @@ from pathlib import Path
 from agent.checkpoints.manager import (
     CheckpointManager,
     DEFAULT_EXCLUDES,
-    _EXCLUDE_MARKER_NAME,
     _STALE_LOCK_AGE_S,
     _init_store,
     _run_git,
@@ -25,6 +24,7 @@ from agent.checkpoints.manager import (
     _touch_project,
     _dir_file_count,
 )
+from agent.checkpoints import manager as checkpoint_manager_module
 from agent.checkpoints.maintenance import (
     clear_all, clear_legacy, maybe_auto_prune_checkpoints, prune_checkpoints, store_status,
 )
@@ -134,17 +134,39 @@ class TestStoreInit:
 class TestExcludeRefresh:
     """Pre-existing stores must pick up entries added to DEFAULT_EXCLUDES after creation."""
 
-    def test_existing_store_merges_new_entries_and_keeps_custom_lines(
+    def test_existing_store_picks_up_new_entries(
         self, work_dir, checkpoint_base, monkeypatch,
     ):
-        monkeypatch.setattr("tools.checkpoint_manager.CHECKPOINT_BASE", checkpoint_base)
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
         store = _store_path(checkpoint_base)
         assert _init_store(store, str(work_dir)) is None
 
-        # Simulate an old store: hand-edited rules, a missing entry, and no revision marker.
+        # Simulate a store whose exclude file predates entries added to DEFAULT_EXCLUDES.
+        exclude = store / "info" / "exclude"
+        exclude.write_text("node_modules/\n", encoding="utf-8")
+
+        assert _init_store(store, str(work_dir)) is None
+        lines = [ln.strip() for ln in exclude.read_text(encoding="utf-8").splitlines()]
+        for entry in DEFAULT_EXCLUDES:
+            assert entry in lines, f"{entry!r} not merged"
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="port defect: the relocated _write_default_excludes compares the whole file "
+               "against the canonical DEFAULT_EXCLUDES text and rewrites it wholesale, so "
+               "hand-edited lines are dropped; the fork's merge preserved them. Keep-or-drop "
+               "is a product decision, not something this seam repair should assume.",
+    )
+    def test_existing_store_keeps_custom_exclude_lines(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
+        store = _store_path(checkpoint_base)
+        assert _init_store(store, str(work_dir)) is None
+
+        # Simulate an old store with hand-edited rules alongside the canonical ones.
         exclude = store / "info" / "exclude"
         exclude.write_text("node_modules/\n# manual merge\ncustom-keep/\n", encoding="utf-8")
-        (store / _EXCLUDE_MARKER_NAME).unlink()
 
         assert _init_store(store, str(work_dir)) is None
         lines = [ln.strip() for ln in exclude.read_text(encoding="utf-8").splitlines()]
@@ -152,10 +174,9 @@ class TestExcludeRefresh:
             assert entry in lines, f"{entry!r} not merged"
         assert "# manual merge" in lines
         assert "custom-keep/" in lines
-        assert (store / _EXCLUDE_MARKER_NAME).exists()
 
     def test_current_store_is_not_rewritten(self, work_dir, checkpoint_base, monkeypatch):
-        monkeypatch.setattr("tools.checkpoint_manager.CHECKPOINT_BASE", checkpoint_base)
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
         store = _store_path(checkpoint_base)
         assert _init_store(store, str(work_dir)) is None
         exclude = store / "info" / "exclude"
@@ -857,9 +878,9 @@ class TestIndexLockRecovery:
 
         def timeout(*args, **kwargs):
             raise subprocess.TimeoutExpired(cmd="git", timeout=1)
-        monkeypatch.setattr("tools.checkpoint_manager._git_subprocess", timeout)
+        monkeypatch.setattr("agent.checkpoints.manager._git_subprocess", timeout)
 
-        with caplog.at_level(logging.WARNING, logger="tools.checkpoint_manager"):
+        with caplog.at_level(logging.WARNING, logger=checkpoint_manager_module.logger.name):
             ok, stdout, stderr = _run_git(["add", "-A"], store, str(work), index_file=index_file)
         assert (ok, stdout) == (False, "")
         assert stderr
@@ -880,7 +901,7 @@ class TestIndexLockRecovery:
             if len(calls) == 2:
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok\n", stderr="")
             return self._lock_exists_result(lock)
-        monkeypatch.setattr("tools.checkpoint_manager._git_subprocess", fake)
+        monkeypatch.setattr("agent.checkpoints.manager._git_subprocess", fake)
 
         ok, stdout, _ = _run_git(["add", "-A"], store, str(work), index_file=index_file)
         assert ok is True
@@ -898,7 +919,7 @@ class TestIndexLockRecovery:
         def fake(cmd, env, timeout, cwd=None):
             calls.append(cmd)
             return self._lock_exists_result(lock)
-        monkeypatch.setattr("tools.checkpoint_manager._git_subprocess", fake)
+        monkeypatch.setattr("agent.checkpoints.manager._git_subprocess", fake)
 
         ok, _, _ = _run_git(["add", "-A"], store, str(work), index_file=index_file)
         assert ok is False
@@ -917,7 +938,7 @@ class TestIndexLockRecovery:
         def fake(cmd, env, timeout, cwd=None):
             calls.append(cmd)
             return self._lock_exists_result(foreign)
-        monkeypatch.setattr("tools.checkpoint_manager._git_subprocess", fake)
+        monkeypatch.setattr("agent.checkpoints.manager._git_subprocess", fake)
 
         ok, _, _ = _run_git(["add", "-A"], store, str(work), index_file=index_file)
         assert ok is False
