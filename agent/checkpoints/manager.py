@@ -711,14 +711,22 @@ def _init_store(store: Path, working_dir: str) -> Optional[str]:
 
 
 def _write_default_excludes(store: Path) -> None:
-    """(Re)write the store's ``info/exclude`` when it differs from :data:`DEFAULT_EXCLUDES`."""
+    """Merge missing :data:`DEFAULT_EXCLUDES` entries into the store's ``info/exclude``.
+
+    Every existing line is kept verbatim — hand-edited rules, comments and blank lines — and only
+    entries whose right-stripped form is absent are appended. A file that already carries them all is
+    left untouched."""
     exclude = store / "info" / "exclude"
-    text = "\n".join(DEFAULT_EXCLUDES) + "\n"
     try:
-        if exclude.is_file() and exclude.read_text(encoding="utf-8-sig") == text:
+        existing = exclude.read_text(encoding="utf-8-sig") if exclude.is_file() else ""
+        present = {line.rstrip() for line in existing.splitlines()}
+        additions = [entry for entry in DEFAULT_EXCLUDES if entry.rstrip() not in present]
+        if not additions:
             return
         exclude.parent.mkdir(exist_ok=True)
-        exclude.write_text(text, encoding="utf-8")
+        prefix = existing if not existing or existing.endswith("\n") else existing + "\n"
+        exclude.write_text(prefix + "\n".join(additions) + "\n", encoding="utf-8")
+        logger.info("checkpoint exclude refreshed: +%d entries", len(additions))
     except OSError as exc:
         logger.debug("Could not write checkpoint excludes: %s", exc)
 

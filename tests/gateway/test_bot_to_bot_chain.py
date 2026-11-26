@@ -74,6 +74,7 @@ def test_chain_rules_follow_enabled_and_config(clock):
     cfg = settings_from_config({"gateway": {"bot_loop_guard": {"max_hops": 7, "bot_replies_expect_reply": "yes"}}})
     assert (cfg.max_hops, cfg.bot_replies_expect_reply) == (7, True)
     assert settings_from_config({}).max_hops == 4 and settings_from_config({}).bot_replies_expect_reply is False
+    assert settings_from_config({}).enabled is True
 
 
 @pytest.mark.asyncio

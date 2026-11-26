@@ -96,6 +96,33 @@ class TestLogicalMessageDedupe:
 
         assert [row["id"] for row in rows] == [live]
 
+    # TOMBSTONE. Fires when persistence/sqlite/conversation/_store/search.py:722-724 (the
+    # `search_messages` pass-through that offsets the SQL window before dedupe runs) stops
+    # being the window's owner — i.e. when dedupe moves into SQL and `offset` starts counting
+    # LOGICAL messages. That trigger OBSOLETES this fixture: it pins today's accepted limitation,
+    # not a protection. When it fires, DELETE this test or INVERT it (two pages must then agree);
+    # never loosen it into passing either way.
+    def test_a_duplicate_straddling_the_offset_boundary_is_served_once(self, db):
+        """``offset`` counts PHYSICAL rows, so the duplicate pair straddles the page boundary."""
+        create_session(db, session_id="s_dupe", source="cli")
+        # Physical rows: [A original, B, A newer] — the two copies of uid X straddle the boundary.
+        _add(db, "s_dupe", "needle A original", UID_A, 700)
+        b_row = _add(db, "s_dupe", "needle B", UID_B, 701)
+        newer = _add(db, "s_dupe", "needle A newer", UID_A, 702)
+
+        first_page = search_messages(db, "needle", limit=1, offset=0, sort="oldest")
+        second_page = search_messages(db, "needle", limit=1, offset=2, sort="oldest")
+
+        # The two pages do not return the same logical message twice: page 1 is B, page 2 is the
+        # surviving copy of A. Collapsing per call drops the older copy the boundary straddles.
+        assert [row["id"] for row in first_page] == [b_row]
+        assert [row["id"] for row in second_page] == [newer]
+        assert _uid(db, first_page[0]["id"]) != _uid(db, second_page[0]["id"])
+        # The accepted limitation, pinned: offset counts PHYSICAL rows, so offset 2 is the third
+        # physical row — the duplicate's own copy — not the second logical message. The older copy
+        # the collapse drops still occupies offset 1, so a caller stepping by 1 serves B twice.
+        assert [row["id"] for row in search_messages(db, "needle", limit=1, offset=1, sort="oldest")] == [b_row]
+
     def test_dedupe_is_scoped_per_session(self, db):
         create_session(db, session_id="s_a", source="cli")
         create_session(db, session_id="s_b", source="cli")

@@ -150,13 +150,10 @@ class TestExcludeRefresh:
         for entry in DEFAULT_EXCLUDES:
             assert entry in lines, f"{entry!r} not merged"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="port defect: the relocated _write_default_excludes compares the whole file "
-               "against the canonical DEFAULT_EXCLUDES text and rewrites it wholesale, so "
-               "hand-edited lines are dropped; the fork's merge preserved them. Keep-or-drop "
-               "is a product decision, not something this seam repair should assume.",
-    )
+    # Port defect, now fixed: the relocated _write_default_excludes compared the whole file
+    # against the canonical DEFAULT_EXCLUDES text and rewrote it wholesale, so hand-edited lines
+    # were dropped; the fork's merge preserved them. Keep-or-drop is a product decision, not
+    # something that seam repair should have assumed.
     def test_existing_store_keeps_custom_exclude_lines(
         self, work_dir, checkpoint_base, monkeypatch,
     ):
@@ -185,6 +182,65 @@ class TestExcludeRefresh:
         assert _init_store(store, str(work_dir)) is None
         assert exclude.read_text(encoding="utf-8") == before
         assert exclude.stat().st_mtime_ns == mtime
+
+    # Gitignore semantics: leading whitespace is significant, trailing whitespace is not. A padded
+    # variant therefore does NOT satisfy the canonical rule, and the merge must still append it.
+    @pytest.mark.parametrize("padded", ["  dist/", "\tdist/"], ids=["space", "tab"])
+    def test_leading_whitespace_variant_gets_the_canonical_entry(
+        self, work_dir, checkpoint_base, monkeypatch, padded,
+    ):
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
+        store = _store_path(checkpoint_base)
+        assert _init_store(store, str(work_dir)) is None
+
+        exclude = store / "info" / "exclude"
+        canonical = [entry for entry in DEFAULT_EXCLUDES if entry != "dist/"]
+        exclude.write_text(padded + "\n" + "\n".join(canonical) + "\n", encoding="utf-8")
+
+        assert _init_store(store, str(work_dir)) is None
+        lines = exclude.read_text(encoding="utf-8").splitlines()
+        assert "dist/" in lines
+        assert padded in lines
+
+    def test_second_refresh_after_the_merge_is_a_noop(
+        self, work_dir, checkpoint_base, monkeypatch, caplog,
+    ):
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
+        store = _store_path(checkpoint_base)
+        assert _init_store(store, str(work_dir)) is None
+
+        exclude = store / "info" / "exclude"
+        canonical = [entry for entry in DEFAULT_EXCLUDES if entry != "dist/"]
+        exclude.write_text("  dist/\n" + "\n".join(canonical) + "\n", encoding="utf-8")
+        assert _init_store(store, str(work_dir)) is None
+        before = exclude.read_text(encoding="utf-8")
+        mtime = os.stat(exclude).st_mtime_ns
+
+        with caplog.at_level(logging.INFO):
+            assert _init_store(store, str(work_dir)) is None
+
+        assert exclude.read_text(encoding="utf-8") == before
+        assert os.stat(exclude).st_mtime_ns == mtime
+        # The no-op path returns before writing and never reaches the append path's INFO log.
+        assert not [
+            record for record in caplog.records
+            if "checkpoint exclude refreshed" in record.getMessage()
+        ]
+
+    def test_trailing_whitespace_does_not_add_a_second_copy(
+        self, work_dir, checkpoint_base, monkeypatch,
+    ):
+        monkeypatch.setattr("agent.checkpoints.manager._resolve_checkpoint_base", lambda: checkpoint_base)
+        store = _store_path(checkpoint_base)
+        assert _init_store(store, str(work_dir)) is None
+
+        exclude = store / "info" / "exclude"
+        exclude.write_text(exclude.read_text(encoding="utf-8") + "dist/ \n", encoding="utf-8")
+
+        assert _init_store(store, str(work_dir)) is None
+        lines = exclude.read_text(encoding="utf-8").splitlines()
+        assert lines.count("dist/") == 1
+        assert "dist/ " in lines
 
 
 # =========================================================================
